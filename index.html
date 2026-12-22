@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Ma Sói</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#12142a">
+<style>
+:root{--bg:#12142a;--card:#1e2142;--ink:#f1efe6;--dim:#a5a8c8;--moon:#f2c96b;--blood:#e5636a}
+body.day{--bg:#f4ead5;--card:#fffaf0;--ink:#2a2418;--dim:#6d6350;--moon:#9a6408;--blood:#b02a33}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:460px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:26px;margin:0 0 12px;color:var(--moon)}
+.card{background:var(--card);border-radius:14px;padding:16px;margin:0 0 12px}
+.dim{color:var(--dim);font-size:14px}
+.code{font-size:44px;font-weight:800;letter-spacing:8px;text-align:center}
+input,button{font:inherit;width:100%;border-radius:10px;padding:13px;margin:5px 0;border:1px solid var(--dim)}
+input{background:transparent;color:var(--ink)}
+button{background:var(--card);color:var(--ink);cursor:pointer}
+button.main{background:var(--moon);color:var(--bg);border:0;font-weight:700}
+button.on{border:2px solid var(--moon);font-weight:700}
+.err{color:var(--blood)}
+.dead{text-decoration:line-through;opacity:.55}
+summary{cursor:pointer;font-weight:700}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const PREFIX='masoi-kr-v1-', $=s=>document.querySelector(s);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const store={get(k){try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+const rand=n=>Math.floor(Math.random()*n);
+const myId=store.get('ms_id')||Math.random().toString(36).slice(2,10); store.set('ms_id',myId);
+const ROLE={wolf:['🐺 Ma Sói','Mỗi đêm cùng bầy chọn một người để cắn.'],seer:['🔮 Tiên Tri','Mỗi đêm soi một người xem có phải Sói không.'],guard:['🛡️ Bảo Vệ','Mỗi đêm che chở một người, không được lặp lại người đêm trước.'],witch:['🧪 Phù Thủy','Có 1 bình cứu và 1 bình độc cho cả ván.'],hunter:['🏹 Thợ Săn','Khi chết được bắn theo một người.'],villager:['🧑‍🌾 Dân Làng','Không có phép gì. Hãy suy luận và bỏ phiếu.']};
+
+let peer=null,isHost=false,code='',name=store.get('ms_name')||'',view=null,conn=null,notice='';
+
+/* ---------- CHỦ PHÒNG ---------- */
+let G=null; const links={};
+const P=id=>G.players.find(p=>p.id===id);
+const alive=()=>G.players.filter(p=>p.alive);
+const withRole=r=>alive().filter(p=>p.role===r);
+
+function newGame(){return{phase:'lobby',night:0,players:[],acts:{},log:[],potions:{heal:true,poison:true},lastGuard:null,dead:[],hunter:null,after:null,winner:null}}
+function deal(){
+  const n=G.players.length, wolves=n>=12?3:n>=8?2:1;
+  const roles=Array(wolves).fill('wolf').concat(['seer','guard']);
+  if(n>=6)roles.push('witch'); if(n>=8)roles.push('hunter');
+  while(roles.length<n)roles.push('villager');
+  for(let i=roles.length-1;i>0;i--){const j=rand(i+1);[roles[i],roles[j]]=[roles[j],roles[i]]}
+  G.players.forEach((p,i)=>{p.role=roles[i];p.alive=true;p.seen=[]});
+  Object.assign(G,{night:0,log:[],potions:{heal:true,poison:true},lastGuard:null,winner:null,hunter:null});
+  G.phase='roles'; G.acts={};
+}
+function startNight(){G.night++;G.phase='night';G.acts={};G.dead=[];G.victim=null}
+function tally(ids){const c={};ids.filter(Boolean).forEach(t=>c[t]=(c[t]||0)+1);const max=Math.max(0,...Object.values(c));return Object.keys(c).filter(k=>c[k]===max)}
+function toWitch(){
+  const top=tally(withRole('wolf').map(p=>G.acts[p.id]));
+  G.victim=top[rand(top.length)]||null;
+  const g=withRole('guard')[0]; G.guarded=g?G.acts[g.id]:null; G.lastGuard=G.guarded;
+  G.phase='witch'; G.acts={};
+  autoWitch();
+}
+function autoWitch(){
+  if(G.phase!=='witch')return;
+  if(withRole('witch')[0]&&(G.potions.heal||G.potions.poison))return;
+  const night=G.night; /* chờ ngẫu nhiên để không lộ Phù Thủy */
+  setTimeout(()=>{if(G.phase==='witch'&&G.night===night){dawn({});push()}},4000+rand(5000));
+}
+function dawn(w){
+  const dead=new Set();
+  if(G.victim&&G.victim!==G.guarded)dead.add(G.victim);
+  if(w.heal&&G.potions.heal&&G.victim){dead.delete(G.victim);G.potions.heal=false}
+  if(w.poison&&G.potions.poison){dead.add(w.poison);G.potions.poison=false}
+  const names=[...dead].map(id=>P(id).name);
+  G.log.push(`Đêm ${G.night}: `+(names.length?names.join(', ')+' đã chết.':'bình yên, không ai chết.'));
+  kill([...dead],'day');
+}
+function checkWin(){
+  const w=withRole('wolf').length, o=alive().length-w;
+  if(!w)G.winner='Dân Làng thắng! 🎉'; else if(w>=o)G.winner='Ma Sói thắng! 🐺';
+  if(G.winner)G.phase='end';
+  return !!G.winner;
+}
+function kill(ids,next){
+  let hunter=null;
+  ids.forEach(id=>{const p=P(id);if(p&&p.alive){p.alive=false;if(p.role==='hunter')hunter=id}});
+  G.acts={};
+  if(hunter){G.phase='hunter';G.hunter=hunter;G.after=next;return}
+  if(checkWin())return;
+  if(next==='night')startNight(); else G.phase='day';
+}
+function needNight(p){return p.alive}
+function handle(id,a){
+  const p=P(id); if(!p)return;
+  const target=a.target&&P(a.target)&&P(a.target).alive?a.target:null;
+  if(a.type==='ready'&&G.phase==='roles'){
+    G.acts[id]=1; if(G.players.every(x=>G.acts[x.id]))startNight();
+  }else if(a.type==='night'&&G.phase==='night'&&p.alive&&!(id in G.acts)&&target){
+    if(p.role==='wolf'&&P(target).role==='wolf')return;
+    if(p.role==='guard'&&target===G.lastGuard)return;
+    if(p.role==='seer'){if(target===id)return;p.seen.push(`${P(target).name}: ${P(target).role==='wolf'?'LÀ SÓI 🐺':'không phải Sói'}`)}
+    G.acts[id]=target; if(alive().every(x=>x.id in G.acts))toWitch();
+  }else if(a.type==='witch'&&G.phase==='witch'&&p.alive&&p.role==='witch'){
+    dawn({heal:!!a.heal,poison:target});
+  }else if(a.type==='vote'&&G.phase==='vote'&&p.alive){
+    G.acts[id]=target||'skip';
+    if(alive().every(x=>x.id in G.acts))countVotes();
+  }else if(a.type==='shoot'&&G.phase==='hunter'&&id===G.hunter){
+    if(target){G.log.push(`Thợ Săn bắn ${P(target).name}.`)}
+    const next=G.after; G.hunter=null; kill(target?[target]:[],next);
+  }else if(isHostAction(id,a)){
+    if(a.type==='start'&&G.phase==='lobby'&&G.players.length>=5)deal();
+    if(a.type==='openvote'&&G.phase==='day'){G.phase='vote';G.acts={}}
+    if(a.type==='skip')forceNext();
+    if(a.type==='again'&&G.phase==='end'){G.phase='lobby';G.players.forEach(x=>{x.alive=true;x.role=null})}
+    if(a.type==='kick'&&G.phase==='lobby'&&a.target!==myId){const c=links[a.target];if(c)c.send({kicked:true});delete links[a.target];G.players=G.players.filter(x=>x.id!==a.target)}
+  }
+}
+const isHostAction=id=>id===myId;
+function countVotes(){
+  const top=tally(Object.values(G.acts)), out=top.length===1&&top[0]!=='skip'?top[0]:null;
+  const detail=alive().filter(x=>x.id in G.acts).map(x=>`${x.name}→${P(G.acts[x.id])?P(G.acts[x.id]).name:'bỏ qua'}`).join(', ');
+  G.log.push(`Phiếu ngày ${G.night}: ${detail}`);
+  G.log.push(out?`${P(out).name} bị treo cổ.`:'Hòa phiếu hoặc đa số bỏ qua, không ai bị treo.');
+  kill(out?[out]:[],'night');
+}
+/* chủ phòng bấm khi có người mất kết nối hoặc không chịu bấm */
+function forceNext(){
+  if(G.phase==='roles')startNight();
+  else if(G.phase==='night')toWitch();
+  else if(G.phase==='witch')dawn({});
+  else if(G.phase==='vote')countVotes();
+  else if(G.phase==='hunter'){const n=G.after;G.hunter=null;kill([],n)}
+}
+function viewFor(id){
+  const me=P(id); if(!me)return null;
+  const wolves=me.role==='wolf';
+  return{code,phase:G.phase,night:G.night,log:G.log,winner:G.winner,host:id===myId,
+    me:{id,role:me.role,alive:me.alive,seen:me.seen||[],acted:id in G.acts,choice:G.acts[id]},
+    players:G.players.map(p=>({id:p.id,name:p.name,alive:p.alive,on:p.id===myId||!!links[p.id],
+      role:(G.phase==='end'||p.id===id||(wolves&&p.role==='wolf'))?p.role:null})),
+    packPicks:wolves&&G.phase==='night'?G.players.filter(p=>p.role==='wolf'&&G.acts[p.id]).map(p=>`${p.name} chọn ${P(G.acts[p.id]).name}`):[],
+    lastGuard:me.role==='guard'?G.lastGuard:null,
+    victim:me.role==='witch'&&G.phase==='witch'&&G.potions.heal&&G.victim?P(G.victim).name:null,
+    potions:me.role==='witch'?G.potions:null,
+    hunter:G.phase==='hunter'?G.hunter:null,
+    voted:G.phase==='vote'?Object.keys(G.acts).length:0};
+}
+function push(){
+  store.set('ms_host',{code,G,at:Date.now()});
+  for(const id in links){const v=viewFor(id);if(v)links[id].send({view:v})}
+  view=viewFor(myId); render();
+}
+function addPlayer(id,nm){
+  let p=P(id); if(p)return true;
+  if(G.phase!=='lobby')return false;
+  let n=nm,i=2; while(G.players.some(x=>x.name===n))n=nm+' '+i++;
+  G.players.push({id,name:n,alive:true,role:null,seen:[]}); return true;
+}
+function host(saved){
+  isHost=true; code=saved?saved.code:Array.from({length:4},()=>'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[rand(31)]).join('');
+  G=saved?saved.G:newGame(); notice='Đang tạo phòng…'; render();
+  peer=new Peer(PREFIX+code);
+  peer.on('open',()=>{notice='';addPlayer(myId,name);autoWitch();push()});
+  peer.on('connection',c=>{
+    let pid=null;
+    c.on('data',m=>{
+      if(m.join){
+        const id=String(m.join.id), nm=String(m.join.name).trim().slice(0,16)||'Ẩn danh';
+        if(id===myId)return;
+        if(!addPlayer(id,nm)){c.send({error:'Ván đã bắt đầu, đợi ván sau nhé.'});return}
+        pid=id; links[id]=c; push();
+      }else if(m.act&&pid&&links[pid]===c){handle(pid,m.act);push()}
+    });
+    c.on('close',()=>{if(pid&&links[pid]===c){delete links[pid];push()}});
+  });
+  peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
+  peer.on('error',e=>{notice=e.type==='unavailable-id'?'Mã phòng đang bận, đợi vài giây rồi tải lại trang.':'Lỗi kết nối: '+e.type;render()});
+  keepAwake();
+}
+
+/* ---------- NGƯỜI CHƠI ---------- */
+let retry=null;
+function join(c){
+  isHost=false; code=c; notice='Đang vào phòng '+code+'…'; render();
+  if(peer)peer.destroy();
+  peer=new Peer();
+  peer.on('open',connect);
+  peer.on('error',e=>{notice=e.type==='peer-unavailable'?'Không thấy phòng. Kiểm tra mã, và máy chủ phòng phải đang mở game.':'Lỗi kết nối: '+e.type;render();if(view)later()});
+  peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
+  keepAwake();
+}
+function connect(){
+  const c=peer.connect(PREFIX+code,{reliable:true}); conn=c;
+  c.on('open',()=>c.send({join:{id:myId,name}}));
+  c.on('data',m=>{
+    if(m.view){view=m.view;notice='';store.set('ms_room',{code,at:Date.now()});render()}
+    else{notice=m.error||'Bạn đã bị mời ra khỏi phòng.';view=null;conn=null;store.set('ms_room',null);render()}
+  });
+  c.on('close',()=>{if(conn===c){notice='Mất kết nối với chủ phòng, đang nối lại…';render();later()}});
+}
+function later(){clearTimeout(retry);retry=setTimeout(()=>{if(conn&&!conn.open&&!peer.destroyed)connect()},2500)}
+function act(a){if(isHost){handle(myId,a);push()}else if(conn&&conn.open)conn.send({act:a})}
+async function keepAwake(){try{await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){keepAwake();if(!isHost&&conn&&!conn.open)later()}});
+
+/* ---------- GIAO DIỆN ---------- */
+let pick=null,pickKey='';
+const btn=(label,attrs,cls='')=>`<button class="${cls}" ${attrs}>${label}</button>`;
+const choose=(list)=>list.map(p=>btn(esc(p.name),`data-pick="${esc(p.id)}"`,pick===p.id?'on':'')).join('');
+const confirmBtn=(type,label)=>pick?btn(label,`data-act="${type}"`,'main'):'';
+
+function body(v){
+  const me=v.me, others=v.players.filter(p=>p.alive&&p.id!==me.id), living=v.players.filter(p=>p.alive);
+  const wait=t=>`<div class="card">${t}</div>`;
+  if(v.phase==='lobby')return`<div class="card"><div class="dim">Mã phòng</div><div class="code">${esc(v.code)}</div></div>
+    <div class="card"><b>${v.players.length} người</b>${v.players.map(p=>`<div>${esc(p.name)}${v.host&&p.id!==me.id?btn('Mời ra',`data-kick="${esc(p.id)}"`):''}</div>`).join('')}</div>
+    ${v.host?(v.players.length>=5?btn('Chia vai và bắt đầu','data-act="start"','main'):wait('Cần ít nhất 5 người.')):wait('Đợi chủ phòng bắt đầu…')}`;
+  if(v.phase==='end')return`<div class="card"><h1>${esc(v.winner)}</h1>${v.players.map(p=>`<div class="${p.alive?'':'dead'}">${esc(p.name)} – ${p.role?ROLE[p.role][0]:''}</div>`).join('')}</div>${v.host?btn('Chơi ván mới','data-act="again"','main'):wait('Đợi chủ phòng mở ván mới…')}`;
+  if(v.phase==='roles')return me.acted?wait('Đợi mọi người xem vai…'):`<div class="card">Mở "Vai của bạn" ở trên, đừng để người khác thấy.</div>${btn('Tôi đã xem vai','data-act="ready"','main')}`;
+  if(v.phase==='hunter')return v.hunter===me.id?`<div class="card"><b>🏹 Bạn đã chết. Chọn người để bắn theo:</b>${choose(living)}${confirmBtn('shoot','Bắn')}${btn('Không bắn ai','data-act="noshoot"')}</div>`:wait('Thợ Săn đang giương cung…');
+  if(v.phase==='day')return wait('☀️ Cả làng thảo luận trực tiếp.')+(v.host?btn('Bắt đầu bỏ phiếu','data-act="openvote"','main'):'');
+  if(!me.alive)return wait('👻 Bạn đã chết. Giữ im lặng và theo dõi nhé.');
+  if(v.phase==='night'){
+    if(me.acted)return wait('😴 Đợi trời sáng…');
+    let q='Nghi ai là Sói? (chỉ để giữ bí mật vai)',list=others;
+    if(me.role==='wolf'){q='Chọn người để cắn';list=living.filter(p=>p.role!=='wolf')}
+    if(me.role==='seer')q='Soi ai?';
+    if(me.role==='guard'){q='Bảo vệ ai?';list=living.filter(p=>p.id!==v.lastGuard)}
+    return`<div class="card"><b>${q}</b>${v.packPicks.map(t=>`<div class="dim">${esc(t)}</div>`).join('')}${choose(list)}${confirmBtn('night','Xác nhận')}</div>`;
+  }
+  if(v.phase==='witch'){
+    if(me.role!=='witch')return wait('🌙 Đêm vẫn chưa qua…');
+    return`<div class="card">${v.potions.heal?(v.victim?`<b>${esc(v.victim)}</b> bị Sói cắn.${btn('Dùng bình cứu','data-act="heal"')}`:'Đêm nay Sói không cắn ai.'):'Bạn đã dùng bình cứu.'}
+      ${v.potions.poison?`<p><b>Đầu độc ai?</b></p>${choose(others)}${confirmBtn('poison','Dùng bình độc')}`:''}${btn('Không làm gì','data-act="pass"','main')}</div>`;
+  }
+  if(v.phase==='vote')return me.acted?wait(`Đã bỏ phiếu. ${v.voted}/${living.length} người xong.`):`<div class="card"><b>Treo cổ ai?</b>${choose(others)}${confirmBtn('vote','Bỏ phiếu')}${btn('Bỏ qua','data-act="abstain"')}</div>`;
+  return'';
+}
+const open={role:false,log:true};
+function render(){
+  const app=$('#app'), v=view;
+  document.body.className=v&&['day','vote'].includes(v.phase)?'day':'';
+  const note=notice?`<p class="err">${esc(notice)}</p>`:'';
+  if(!v){
+    const typed=$('#nm')?{n:$('#nm').value,c:$('#cd').value}:{n:name,c:new URLSearchParams(location.search).get('p')||''};
+    app.innerHTML=`<h1>🐺 Ma Sói</h1>${note}<div class="card"><input id="nm" maxlength="16" placeholder="Tên của bạn" value="${esc(typed.n)}">
+      ${btn('Tạo phòng (làm chủ phòng)','data-ui="host"','main')}
+      <input id="cd" maxlength="4" placeholder="Mã phòng 4 ký tự" value="${esc(typed.c)}" style="text-transform:uppercase">${btn('Vào phòng','data-ui="join"')}</div>`;
+    return;
+  }
+  const key=v.phase+v.night; if(key!==pickKey){pick=null;pickKey=key}
+  const title={lobby:'Phòng chờ',roles:'Xem vai',night:`🌙 Đêm ${v.night}`,witch:`🌙 Đêm ${v.night}`,day:`☀️ Ngày ${v.night}`,vote:'🗳️ Bỏ phiếu',hunter:'🏹 Phát súng cuối',end:'Kết thúc'}[v.phase];
+  const r=v.me.role&&ROLE[v.me.role];
+  const pack=v.me.role==='wolf'?`<div>Bầy Sói: ${v.players.filter(p=>p.role==='wolf').map(p=>esc(p.name)).join(', ')}</div>`:'';
+  app.innerHTML=`<h1>${title}</h1>${note}
+    ${r&&v.phase!=='end'?`<details class="card" data-d="role" ${open.role?'open':''}><summary>Vai của bạn (bấm để xem)</summary><h2>${r[0]}</h2><div>${r[1]}</div>${pack}${v.me.seen.map(s=>`<div>🔮 ${esc(s)}</div>`).join('')}</details>`:''}
+    ${body(v)}
+    ${v.log.length?`<details class="card" data-d="log" ${open.log?'open':''}><summary>Diễn biến</summary>${v.log.slice().reverse().map(l=>`<div>${esc(l)}</div>`).join('')}</details>`:''}
+    ${['lobby','end'].includes(v.phase)?'':`<div class="card">${v.players.map(p=>`<div class="${p.alive?'':'dead'}">${esc(p.name)}${p.on?'':' (mất kết nối)'}</div>`).join('')}</div>`}
+    ${v.host&&['roles','night','witch','vote','hunter'].includes(v.phase)?btn('⏭ Bỏ qua lượt chờ (chủ phòng)','data-ui="skip"'):''}
+    ${btn('Rời phòng','data-ui="leave"')}`;
+}
+document.addEventListener('toggle',e=>{const k=e.target.dataset&&e.target.dataset.d;if(k)open[k]=e.target.open},true);
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b)return; const d=b.dataset;
+  if(d.ui==='host'||d.ui==='join'){
+    name=$('#nm').value.trim().slice(0,16); const c=$('#cd').value.trim().toUpperCase();
+    if(!name){notice='Nhập tên trước đã.';return render()}
+    store.set('ms_name',name);
+    if(!window.Peer){notice='Không tải được thư viện kết nối. Kiểm tra mạng rồi tải lại trang.';return render()}
+    if(d.ui==='host')host(); else if(c.length===4)join(c); else{notice='Mã phòng gồm 4 ký tự.';render()}
+  }else if(d.ui==='leave'){
+    if(!confirm('Rời phòng?'))return; store.set('ms_room',null);store.set('ms_host',null);location.reload();
+  }else if(d.ui==='skip'){ if(confirm('Bỏ qua những người chưa bấm?'))act({type:'skip'}) }
+  else if(d.pick){pick=d.pick;render()}
+  else if(d.kick)act({type:'kick',target:d.kick});
+  else if(d.act){
+    const t=d.act;
+    if(t==='heal')act({type:'witch',heal:true});
+    else if(t==='poison')act({type:'witch',target:pick});
+    else if(t==='pass')act({type:'witch'});
+    else if(t==='abstain')act({type:'vote'});
+    else if(t==='noshoot')act({type:'shoot'});
+    else act({type:t,target:pick});
+    pick=null;
+  }
+});
+/* tải lại trang thì vào lại ván đang chơi (trong 2 giờ) */
+(function resume(){
+  const fresh=s=>s&&Date.now()-s.at<72e5, h=store.get('ms_host'), r=store.get('ms_room');
+  if(window.Peer&&name&&fresh(h))host(h); else if(window.Peer&&name&&fresh(r))join(r.code); else render();
+})();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
